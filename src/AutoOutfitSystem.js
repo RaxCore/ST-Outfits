@@ -4,13 +4,15 @@ import { extension_settings } from "../../../../extensions.js";
 export class AutoOutfitSystem {
     constructor(outfitManager, userManager = null) {
         this.outfitManager = outfitManager;
-        this.userManager = userManager; // NEU
-        this.isEnabled = false;        this.systemPrompt = this.getDefaultPrompt();
+        this.userManager = userManager;
+        this.isEnabled = false;
+        this.systemPrompt = this.getDefaultPrompt();
         this.commandPattern = /outfit-system_(\w+)_([\w-]+)\(([^)]*)\)/g;
         this.isProcessing = false;
         this.consecutiveFailures = 0;
         this.maxConsecutiveFailures = 5;
-        this.eventHandler = null;
+        this.messageEventHandler = null;
+        this.chatChangeEventHandler = null;
         this.maxRetries = 3;
         this.retryDelay = 2000;
         this.currentRetryCount = 0;
@@ -39,7 +41,7 @@ Available clothing slots: headwear, topwear, topunderwear, bottomwear, bottomund
 Available accessory slots: head-accessory, ears-accessory, eyes-accessory, mouth-accessory, neck-accessory, body-accessory, arms-accessory, hands-accessory, waist-accessory, bottom-accessory, legs-accessory, foot-accessory
 
 STRICT RULES:
-1. NO FAKE EXAMPLES: Never invent or use clothing from prompt instructions. Only use items explicitly mentioned in the chat messages.
+1. NO FAKE EXAMPLES: Never invent or use clothing from prompt instructions. Only use items explicitly mentioned in the chat messages or the World state block.
 2. JUMPSUITS / DRESSES / FULL-BODY OUTFITS: If a one-piece outfit is worn (e.g. jumpsuit, dress, robe, bodysuit), set it as "topwear" and output a "remove" command for bottomwear (unless pants are worn underneath).
 3. UNDERWEAR TRACKING:
    - If underwear (bra, panties, boxers, lingerie) is mentioned or changed, update "topunderwear" and "bottomunderwear".
@@ -76,10 +78,8 @@ STRICT RULES:
         
         const { eventSource, event_types } = getContext();
         
-        // Use MESSAGE_RECEIVED instead of CHARACTER_MESSAGE_RENDERED
-        // This event fires when new messages are added to chat (before rendering)
-        this.eventHandler = (data) => {
-            // Only process AI messages (not user messages) and only after app is initialized
+        // 1. Bei neuen KI-Nachrichten triggern
+        this.messageEventHandler = (data) => {
             if (this.isEnabled && !this.isProcessing && this.appInitialized && 
                 data && !data.is_user) {
                 console.log('[AutoOutfitSystem] New AI message received, processing...');
@@ -88,24 +88,42 @@ STRICT RULES:
                         console.error('Auto outfit processing failed:', error);
                         this.consecutiveFailures++;
                     });
-                }, 1000); // Shorter delay since we're processing earlier
+                }, 1000);
             }
         };
         
-        eventSource.on(event_types.MESSAGE_RECEIVED, this.eventHandler);
-        console.log('[AutoOutfitSystem] Event listener registered for MESSAGE_RECEIVED');
+        // 2. Bei Chat-Wechsel (oder Neuladen) Kleidung sofort aus World State / History synchronisieren
+        this.chatChangeEventHandler = () => {
+            if (this.isEnabled && !this.isProcessing && this.appInitialized) {
+                console.log('[AutoOutfitSystem] Chat changed, synchronizing outfits...');
+                setTimeout(() => {
+                    this.processOutfitCommands().catch(error => {
+                        console.error('Auto outfit sync on chat change failed:', error);
+                    });
+                }, 1500);
+            }
+        };
+        
+        eventSource.on(event_types.MESSAGE_RECEIVED, this.messageEventHandler);
+        if (event_types.CHAT_CHANGED) {
+            eventSource.on(event_types.CHAT_CHANGED, this.chatChangeEventHandler);
+        }
+        console.log('[AutoOutfitSystem] Event listeners registered (MESSAGE_RECEIVED, CHAT_CHANGED)');
     }
 
     removeEventListeners() {
-        if (this.eventHandler) {
-            const { eventSource, event_types } = getContext();
-            eventSource.off(event_types.MESSAGE_RECEIVED, this.eventHandler);
-            this.eventHandler = null;
-            console.log('[AutoOutfitSystem] Event listener removed');
+        const { eventSource, event_types } = getContext();
+        if (this.messageEventHandler) {
+            eventSource.off(event_types.MESSAGE_RECEIVED, this.messageEventHandler);
+            this.messageEventHandler = null;
         }
+        if (this.chatChangeEventHandler && event_types.CHAT_CHANGED) {
+            eventSource.off(event_types.CHAT_CHANGED, this.chatChangeEventHandler);
+            this.chatChangeEventHandler = null;
+        }
+        console.log('[AutoOutfitSystem] Event listeners removed');
     }
 
-    // Mark app as initialized to prevent processing of existing messages
     markAppInitialized() {
         if (!this.appInitialized) {
             this.appInitialized = true;
@@ -148,7 +166,7 @@ STRICT RULES:
                 
                 this.consecutiveFailures = 0;
                 this.showPopup('Outfit check completed.', 'success');
-                return; // Success!
+                return;
                 
             } catch (error) {
                 this.currentRetryCount++;
@@ -157,7 +175,7 @@ STRICT RULES:
                     console.log(`[AutoOutfitSystem] Attempt ${this.currentRetryCount} failed, retrying in ${this.retryDelay}ms...`, error);
                     await this.delay(this.retryDelay);
                 } else {
-                    throw error; // All retries exhausted
+                    throw error;
                 }
             }
         }
@@ -208,6 +226,43 @@ STRICT RULES:
         return output;
     }
 
+    /**
+     * Sucht im gesamten Chatverlauf nach dem neuesten [World state] / [Current scene] Block (z. B. aus Cairn Memory).
+     */
+    extractWorldState() {
+        try {
+            const { getContext } = SillyTavern ? { getContext: SillyTavern.getContext } : { getContext: () => ({}) };
+            const context = (typeof getContext === 'function' ? getContext() : {}) || {};
+            const chat = context.chat;
+            
+            if (!chat || !Array.isArray(chat) || chat.length === 0) return '';
+            
+            // Rückwärts suchen (neueste Nachricht zuerst)
+            for (let i = chat.length - 1; i >= 0; i--) {
+                const msg = chat[i];
+                const text = msg.mes || msg.extra?.display_text || '';
+                
+                // Matcht [World state], [Current scene], ▼ World state oder entsprechende Tags
+                if (/(\[World state\]|\[Current scene\]|World state|Present:)/i.test(text)) {
+                    // Falls es in einem collapsible/details block ist oder mit [World state] beginnt
+                    const worldStateMatch = text.match(/(?:\[World state\]|▼\s*World state|<summary>.*?World state.*?<\/summary>)([\s\S]*?)(?:$|<\/details>|\[End state\])/i);
+                    if (worldStateMatch && worldStateMatch[1].trim()) {
+                        return worldStateMatch[1].trim();
+                    }
+                    
+                    const sceneMatch = text.match(/\[Current scene\]([\s\S]*?)(?:$|<\/details>)/i);
+                    if (sceneMatch && sceneMatch[1].trim()) {
+                        return `[Current scene]${sceneMatch[1].trim()}`;
+                    }
+                }
+            }
+            return '';
+        } catch (e) {
+            console.warn('[AutoOutfitSystem] Could not extract world state:', e);
+            return '';
+        }
+    }
+
     async executeGenCommand() {
         const recentMessages = this.getLastMessages(7);
         if (!recentMessages.trim()) {
@@ -221,12 +276,13 @@ STRICT RULES:
 
         const { generateRaw } = getContext();
         const currentOutfitBlock = this.getOutfitStateString();
+        const worldStateBlock = this.extractWorldState();
         
         const dynamicPrompt = `You are an automated outfit detection tool.
 Target Character: "${charName}" (use: outfit-system_...)
 Target User: "${userName}" (use: user-outfit-system_...)
 
-Your task: Read the recent messages, narrative text, and any [World state] / [Current scene] summary blocks. Extract all clothing items currently worn, changed, or described for ${charName} and ${userName}.
+Your task: Read the definitive World State and the recent messages. Determine and extract all clothing items currently worn or changed for ${charName} and ${userName}.
 
 COMMAND SYNTAX:
 - For ${charName}:
@@ -241,13 +297,20 @@ Clothing: headwear, topwear, topunderwear, bottomwear, bottomunderwear, footwear
 Accessories: head-accessory, ears-accessory, eyes-accessory, mouth-accessory, neck-accessory, body-accessory, arms-accessory, hands-accessory, waist-accessory, bottom-accessory, legs-accessory, foot-accessory
 
 CRITICAL RULES:
-1. WORLD STATE & LISTS: Whenever an outfit is listed (including in [World state], e.g. "${userName} — outfit: Dark blue denim jeans, dark grey button down shirt, grey sneakers"), you MUST output "wear" commands for all those items!
-2. NARRATIVE ACTIONS: If someone puts on, changes, or removes clothes in the text, output the corresponding "wear" or "remove" commands.
+1. DEFINITIVE WORLD STATE: If an outfit is defined in the WORLD STATE / Cairn Memory (e.g. "${userName} — outfit: Dark blue denim jeans, dark grey button down shirt, grey sneakers" or "${charName} — outfit: White blouse, black pencil skirt, black pumps"), and no newer outfit change occurred in the dialogue, you MUST output "wear" commands for all those items!
+2. NARRATIVE ACTIONS: If someone changes, removes, or puts on clothes in recent dialogue, apply those changes over the world state.
 3. REMOVAL: If an item is taken off or a body part is bare (e.g. bare feet), output a "remove" command for that slot.
-4. Output plain text commands ONLY, one per line. Do NOT write explanations, markdown fences, or JSON.
-5. ONLY output [none] if absolutely no clothing items, outfits, or changes are mentioned anywhere in the text.`;
+4. HAIR IS NOT HEADWEAR: Never classify hairstyles, buns, or hair as headwear. Headwear is strictly hats, caps, helmets, or beanies.
+5. Output plain text commands ONLY, one per line. Do NOT write explanations, markdown fences, or JSON.
+6. ONLY output [none] if both outfits are already 100% up to date with the state and recent messages.`;
 
-        const promptText = `${dynamicPrompt}\n\n${currentOutfitBlock}\n\nRecent Messages:\n${recentMessages}\n\nOutput commands:`;
+        let promptText = `${dynamicPrompt}\n\n${currentOutfitBlock}`;
+        
+        if (worldStateBlock) {
+            promptText += `\n\nDEFINITIVE WORLD STATE (from Cairn Memory):\n${worldStateBlock}`;
+        }
+        
+        promptText += `\n\nRecent Messages:\n${recentMessages}\n\nOutput commands:`;
         
         console.log(`[AutoOutfitSystem] Checking outfits for Character: "${charName}" and User: "${userName}"...`);
         console.log('[AutoOutfitSystem] Prompt sent to LLM:\n', promptText);
@@ -313,7 +376,6 @@ CRITICAL RULES:
         if (!text) return [];
         
         const commands = [];
-        // Matcht sowohl outfit-system_... als auch user-outfit-system_...
         const matches = text.matchAll(/(user-)?outfit-system_(\w+)_([\w-]+)\(([^)]*)\)/g);
         
         for (const match of matches) {
@@ -323,9 +385,6 @@ CRITICAL RULES:
         console.log(`[AutoOutfitSystem] Found ${commands.length} commands:`, commands);
         return commands;
     }
-
-
-    
 
     async processCommandBatch(commands) {
         if (!commands || commands.length === 0) {
@@ -441,7 +500,7 @@ CRITICAL RULES:
                     console.log('[AutoOutfitSystem] Bot outfit panel updated');
                 }
                 if (window.userOutfitPanel && window.userOutfitPanel.isVisible) {
-                    window.userOutfitPanel.outfitManager.loadOutfit(); // HIER: outfitManager statt userManager
+                    window.userOutfitPanel.outfitManager.loadOutfit();
                     window.userOutfitPanel.renderContent();
                     console.log('[AutoOutfitSystem] User outfit panel updated');
                 }
@@ -464,7 +523,6 @@ CRITICAL RULES:
                 return '';
             }
             
-            // Filtere leere Nachrichten und reine Bild-Platzhalter heraus
             const validMessages = chat.filter(msg => {
                 if (!msg || typeof msg !== 'object') return false;
                 const text = (msg.mes || msg.extra?.display_text || '').trim();
