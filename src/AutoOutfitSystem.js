@@ -209,7 +209,7 @@ STRICT RULES:
     }
 
     async executeGenCommand() {
-        const recentMessages = this.getLastMessages(3);
+        const recentMessages = this.getLastMessages(7);
         if (!recentMessages.trim()) {
             throw new Error('No valid messages to process');
         }
@@ -451,7 +451,7 @@ CRITICAL RULES:
         }, 500);
     }
 
-    getLastMessages(count = 3) {
+    getLastMessages(count = 7) {
         try {
             const { getContext } = SillyTavern ? { getContext: SillyTavern.getContext } : { getContext: () => ({}) };
             const context = (typeof getContext === 'function' ? getContext() : {}) || {};
@@ -464,10 +464,13 @@ CRITICAL RULES:
                 return '';
             }
             
-            const validMessages = chat.filter(msg => 
-                msg && typeof msg === 'object' && 
-                (typeof msg.mes === 'string' || typeof msg.extra?.display_text === 'string')
-            );
+            // Filtere leere Nachrichten und reine Bild-Platzhalter heraus
+            const validMessages = chat.filter(msg => {
+                if (!msg || typeof msg !== 'object') return false;
+                const text = (msg.mes || msg.extra?.display_text || '').trim();
+                if (!text || text === 'Generated image') return false;
+                return true;
+            });
             
             if (validMessages.length === 0) {
                 console.log('[AutoOutfitSystem] No valid messages found');
