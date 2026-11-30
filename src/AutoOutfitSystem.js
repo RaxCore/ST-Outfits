@@ -222,33 +222,40 @@ STRICT RULES:
         const { generateRaw } = getContext();
         const currentOutfitBlock = this.getOutfitStateString();
         
-        const dynamicPrompt = `Analyze the recent messages, narrative descriptions, and any [World state] / [Current scene] blocks for both ${charName} (AI Character) and ${userName} (User).
-Determine what clothing items ${charName} and ${userName} are currently wearing, putting on, or removing.
+        const dynamicPrompt = `You are an automated outfit detection tool.
+Target Character: "${charName}" (use: outfit-system_...)
+Target User: "${userName}" (use: user-outfit-system_...)
 
-IMPORTANT INSTRUCTIONS:
-- Character Name: ${charName} -> use: outfit-system_wear_slot("Item") or outfit-system_remove_slot()
-- User Name: ${userName} -> use: user-outfit-system_wear_slot("Item") or user-outfit-system_remove_slot()
+Your task: Read the recent messages, narrative text, and any [World state] / [Current scene] summary blocks. Extract all clothing items currently worn, changed, or described for ${charName} and ${userName}.
 
-Output plain text commands ONLY (one per line). Do NOT output JSON or markdown code blocks.
+COMMAND SYNTAX:
+- For ${charName}:
+  outfit-system_wear_SLOT("Item Name")
+  outfit-system_remove_SLOT()
+- For ${userName}:
+  user-outfit-system_wear_SLOT("Item Name")
+  user-outfit-system_remove_SLOT()
 
-Available clothing slots: headwear, topwear, topunderwear, bottomwear, bottomunderwear, footwear, footunderwear
-Available accessory slots: head-accessory, ears-accessory, eyes-accessory, mouth-accessory, neck-accessory, body-accessory, arms-accessory, hands-accessory, waist-accessory, bottom-accessory, legs-accessory, foot-accessory
+AVAILABLE SLOTS:
+Clothing: headwear, topwear, topunderwear, bottomwear, bottomunderwear, footwear, footunderwear
+Accessories: head-accessory, ears-accessory, eyes-accessory, mouth-accessory, neck-accessory, body-accessory, arms-accessory, hands-accessory, waist-accessory, bottom-accessory, legs-accessory, foot-accessory
 
-Rules:
-1. If a [World state], [Status], or narrative describes an outfit for ${userName} or ${charName} that differs from the recorded outfit, output commands to update them.
-2. If an item is removed or someone is described as bare, output a remove command (e.g. user-outfit-system_remove_footwear()).
-3. Hair is NOT headwear.
-4. If no clothing items or changes are mentioned for a person, do not output commands for that person.
-5. If nothing changed, output [none].`;
+CRITICAL RULES:
+1. WORLD STATE & LISTS: Whenever an outfit is listed (including in [World state], e.g. "${userName} — outfit: Dark blue denim jeans, dark grey button down shirt, grey sneakers"), you MUST output "wear" commands for all those items!
+2. NARRATIVE ACTIONS: If someone puts on, changes, or removes clothes in the text, output the corresponding "wear" or "remove" commands.
+3. REMOVAL: If an item is taken off or a body part is bare (e.g. bare feet), output a "remove" command for that slot.
+4. Output plain text commands ONLY, one per line. Do NOT write explanations, markdown fences, or JSON.
+5. ONLY output [none] if absolutely no clothing items, outfits, or changes are mentioned anywhere in the text.`;
 
-        const promptText = `${dynamicPrompt}\n\n${currentOutfitBlock}\n\nRecent Messages:\n${recentMessages}\n\nOutput:`;
+        const promptText = `${dynamicPrompt}\n\n${currentOutfitBlock}\n\nRecent Messages:\n${recentMessages}\n\nOutput commands:`;
         
         console.log(`[AutoOutfitSystem] Checking outfits for Character: "${charName}" and User: "${userName}"...`);
+        console.log('[AutoOutfitSystem] Prompt sent to LLM:\n', promptText);
         
         try {
             const result = await generateRaw({
                 prompt: promptText,
-                systemPrompt: "You are an outfit change detection system. Output outfit commands when clothing is described or changed."
+                systemPrompt: "You are a precise outfit command extractor. Output only valid outfit commands or [none]."
             });
 
             if (!result) {
@@ -446,7 +453,11 @@ Rules:
 
     getLastMessages(count = 3) {
         try {
-            const { chat } = getContext();
+            const { getContext } = SillyTavern ? { getContext: SillyTavern.getContext } : { getContext: () => ({}) };
+            const context = (typeof getContext === 'function' ? getContext() : {}) || {};
+            const chat = context.chat;
+            const userName = context.name1 || 'User';
+            const charName = this.outfitManager?.character || context.name2 || 'Character';
             
             if (!chat || !Array.isArray(chat) || chat.length === 0) {
                 console.log('[AutoOutfitSystem] No chat or empty chat array');
@@ -455,8 +466,7 @@ Rules:
             
             const validMessages = chat.filter(msg => 
                 msg && typeof msg === 'object' && 
-                typeof msg.mes === 'string' && 
-                typeof msg.is_user === 'boolean'
+                (typeof msg.mes === 'string' || typeof msg.extra?.display_text === 'string')
             );
             
             if (validMessages.length === 0) {
@@ -465,9 +475,11 @@ Rules:
             }
             
             const recentMessages = validMessages.slice(-count);
-            return recentMessages.map(msg => 
-                `${msg.is_user ? 'User' : (msg.name || 'AI')}: ${msg.mes}`
-            ).join('\n');
+            return recentMessages.map(msg => {
+                const speaker = msg.is_user ? userName : (msg.name || charName);
+                const content = msg.mes || msg.extra?.display_text || '';
+                return `${speaker}: ${content}`;
+            }).join('\n\n');
             
         } catch (error) {
             console.error('Error getting last messages:', error);
