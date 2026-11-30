@@ -22,34 +22,34 @@ export class AutoOutfitSystem {
     }
 
     getDefaultPrompt() {
-        return `Analyze the actions, state, and descriptions of both the character and the user in the recent messages. Determine which clothing items they are currently wearing, putting on, or taking off.
+        return `Analyze the actions, state, and descriptions of both the character and the user in the recent messages. Determine which clothing items and underwear they are currently wearing, putting on, or taking off.
 
 IMPORTANT: Output commands as plain text, NOT as JSON.
 Formats:
 For character:
-outfit-system_wear_headwear("Red Cap")
-outfit-system_remove_topwear()
-outfit-system_remove_bottomwear()
-outfit-system_remove_footwear()
+outfit-system_wear_<slot>("<item description>")
+outfit-system_remove_<slot>()
 
 For user:
-user-outfit-system_wear_topwear("Grey T-Shirt")
-user-outfit-system_remove_footwear()
-user-outfit-system_remove_footunderwear()
-user-outfit-system_remove_bottomwear()
+user-outfit-system_wear_<slot>("<item description>")
+user-outfit-system_remove_<slot>()
 
 Available actions: wear, remove, change
-Available slots:
-- Clothing: headwear, topwear, topunderwear, bottomwear, bottomunderwear, footwear, footunderwear
-- Accessories: head-accessory, ears-accessory, eyes-accessory, mouth-accessory, neck-accessory, body-accessory, arms-accessory, hands-accessory, waist-accessory, bottom-accessory, legs-accessory, foot-accessory
+Available clothing slots: headwear, topwear, topunderwear, bottomwear, bottomunderwear, footwear, footunderwear
+Available accessory slots: head-accessory, ears-accessory, eyes-accessory, mouth-accessory, neck-accessory, body-accessory, arms-accessory, hands-accessory, waist-accessory, bottom-accessory, legs-accessory, foot-accessory
 
 STRICT RULES:
-1. HAIR IS NOT HEADWEAR: Never put hairstyles or natural hair into headwear. Headwear is ONLY hats, caps, helmets, beanies, or hoods.
-2. REMOVALS: If a character or user removes an item, is described as bare (e.g. bare feet, bare legs, bare chest), or a slot is explicitly "none" / "off" / "on the floor", you MUST output a "remove" command for that specific slot (e.g. user-outfit-system_remove_footwear()).
-3. WEARING: If an item is explicitly worn or put on, output a "wear" command with the item name.
-4. If no clothing items or changes are mentioned for a person, do not output commands for that person.
-5. If nothing changed or was described, output [none].
-6. Always use the exact slot names listed above. Never invent new slot names.`;
+1. NO FAKE EXAMPLES: Never invent or use clothing from prompt instructions. Only use items explicitly mentioned in the chat messages.
+2. JUMPSUITS / DRESSES / FULL-BODY OUTFITS: If a one-piece outfit is worn (e.g. jumpsuit, dress, robe, bodysuit), set it as "topwear" and output a "remove" command for bottomwear (unless pants are worn underneath).
+3. UNDERWEAR TRACKING:
+   - If underwear (bra, panties, boxers, lingerie) is mentioned or changed, update "topunderwear" and "bottomunderwear".
+   - If a character takes off their clothes down to bare skin / nude, output "remove" commands for all clothing and underwear slots.
+   - If an outfit clearly replaces the previous clothes, update or remove the old items accordingly.
+4. HAIR IS NOT HEADWEAR: Never put hairstyles or natural hair into headwear. Headwear is ONLY hats, caps, beanies, helmets, or hoods.
+5. REMOVALS: If an item is taken off or described as bare/off, output a "remove" command for that slot.
+6. If no clothing items or changes are mentioned for a person, do not output commands for that person.
+7. If nothing changed or was described at all, output [none].
+8. Always use the exact slot names listed above. Never invent new slot names.`;
     }
 
     enable() {
@@ -164,11 +164,14 @@ STRICT RULES:
     }
     
     getOutfitStateString() {
-        // Dynamically build the outfit string. This avoids regex issues with macros in prompt templates
-        // and ensures the LLM sees exactly what we have in memory.
-        let output = `Here is what the character and user are currently wearing:\n\n**<BOT>'s Current Outfit**\n`;
+        const { getContext } = SillyTavern ? { getContext: SillyTavern.getContext } : { getContext: () => ({}) };
+        const context = (typeof getContext === 'function' ? getContext() : {}) || {};
+        const charName = this.outfitManager.character || context.name2 || 'Character';
+        const userName = context.name1 || 'User';
 
-        // 1. Bot Clothing
+        let output = `Current recorded outfits in memory:\n\n**${charName}'s Current Outfit**\n`;
+
+        // 1. Bot Clothing & Accessories
         const clothingSlots = ['headwear', 'topwear', 'topunderwear', 'bottomwear', 'bottomunderwear', 'footwear', 'footunderwear'];
         clothingSlots.forEach(slot => {
             const val = this.outfitManager.currentValues[slot] || 'None';
@@ -176,8 +179,7 @@ STRICT RULES:
             output += `${displaySlot}: ${val}\n`;
         });
 
-        // 2. Bot Accessories
-        output += `\n**<BOT>'s Accessories**\n`;
+        output += `\n**${charName}'s Accessories**\n`;
         const accessorySlots = this.outfitManager.slots.filter(s => !clothingSlots.includes(s));
         accessorySlots.forEach(slot => {
             const val = this.outfitManager.currentValues[slot] || 'None';
@@ -185,16 +187,16 @@ STRICT RULES:
             output += `${displaySlot}: ${val}\n`;
         });
 
-        // 3. User Clothing & Accessories (if UserOutfitManager is provided)
+        // 2. User Clothing & Accessories
         if (this.userManager) {
-            output += `\n**User's Current Outfit**\n`;
+            output += `\n**${userName}'s Current Outfit**\n`;
             clothingSlots.forEach(slot => {
                 const val = this.userManager.currentValues[slot] || 'None';
                 const displaySlot = slot.replace('underwear', ' Underwear').replace(/^./, c => c.toUpperCase());
                 output += `${displaySlot}: ${val}\n`;
             });
 
-            output += `\n**User's Accessories**\n`;
+            output += `\n**${userName}'s Accessories**\n`;
             const userAccessorySlots = this.userManager.slots.filter(s => !clothingSlots.includes(s));
             userAccessorySlots.forEach(slot => {
                 const val = this.userManager.currentValues[slot] || 'None';
@@ -212,19 +214,41 @@ STRICT RULES:
             throw new Error('No valid messages to process');
         }
 
+        const { getContext } = SillyTavern ? { getContext: SillyTavern.getContext } : { getContext: () => ({}) };
+        const context = (typeof getContext === 'function' ? getContext() : {}) || {};
+        const charName = this.outfitManager.character || context.name2 || 'Character';
+        const userName = context.name1 || 'User';
+
         const { generateRaw } = getContext();
-        
-        // Generate the current outfit block dynamically
         const currentOutfitBlock = this.getOutfitStateString();
         
-        const promptText = `${this.systemPrompt}\n\n${currentOutfitBlock}\n\nRecent Messages:\n${recentMessages}\n\nOutput:`;
+        const dynamicPrompt = `Analyze the recent messages, narrative descriptions, and any [World state] / [Current scene] blocks for both ${charName} (AI Character) and ${userName} (User).
+Determine what clothing items ${charName} and ${userName} are currently wearing, putting on, or removing.
+
+IMPORTANT INSTRUCTIONS:
+- Character Name: ${charName} -> use: outfit-system_wear_slot("Item") or outfit-system_remove_slot()
+- User Name: ${userName} -> use: user-outfit-system_wear_slot("Item") or user-outfit-system_remove_slot()
+
+Output plain text commands ONLY (one per line). Do NOT output JSON or markdown code blocks.
+
+Available clothing slots: headwear, topwear, topunderwear, bottomwear, bottomunderwear, footwear, footunderwear
+Available accessory slots: head-accessory, ears-accessory, eyes-accessory, mouth-accessory, neck-accessory, body-accessory, arms-accessory, hands-accessory, waist-accessory, bottom-accessory, legs-accessory, foot-accessory
+
+Rules:
+1. If a [World state], [Status], or narrative describes an outfit for ${userName} or ${charName} that differs from the recorded outfit, output commands to update them.
+2. If an item is removed or someone is described as bare, output a remove command (e.g. user-outfit-system_remove_footwear()).
+3. Hair is NOT headwear.
+4. If no clothing items or changes are mentioned for a person, do not output commands for that person.
+5. If nothing changed, output [none].`;
+
+        const promptText = `${dynamicPrompt}\n\n${currentOutfitBlock}\n\nRecent Messages:\n${recentMessages}\n\nOutput:`;
         
-        console.log('[AutoOutfitSystem] Generating outfit commands with generateRaw...');
+        console.log(`[AutoOutfitSystem] Checking outfits for Character: "${charName}" and User: "${userName}"...`);
         
         try {
             const result = await generateRaw({
                 prompt: promptText,
-                systemPrompt: "You are an outfit change detection system. Analyze the conversation and output outfit commands when clothing changes occur."
+                systemPrompt: "You are an outfit change detection system. Output outfit commands when clothing is described or changed."
             });
 
             if (!result) {
